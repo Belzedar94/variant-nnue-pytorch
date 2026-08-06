@@ -10,3 +10,4 @@ torchaudio; platform_system != "Windows"
 pytorch-lightning==1.9.5
 tensorboard
 cupy-cuda11x
+safetensors==0.8.0
