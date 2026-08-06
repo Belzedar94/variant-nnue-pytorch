@@ -1,0 +1,45 @@
+{
+  "schema": "alice-native-trainer-traces-v1",
+  "positions": [
+    {
+      "id": "start",
+      "fen": "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+      "traceSha256": "295564F03D715536EF3E0765E4731C9F0B3D795F457BE09F4EB59C4F34B8C8E8"
+    },
+    {
+      "id": "golden-same",
+      "fen": "4k3/8/8/8/8/8/4P3/4K3 w - - 0 1",
+      "traceSha256": "5DC4BBA9B1D2282E8C8505D5CB299491D5802F41A928D8C4E9F02FEDA921CF44"
+    },
+    {
+      "id": "golden-other",
+      "fen": "4k3/8/8/8/4|P3/8/8/4K3 w - - 0 1",
+      "traceSha256": "9DF435CAEAC24E53F3C97E15ADF5D76CAA529B37F1F12C88CD8B0C0DBC7159D2"
+    },
+    {
+      "id": "threat-same",
+      "fen": "n3k3/8/8/8/8/8/8/R3K3 w - - 0 1",
+      "traceSha256": "6B854B5E2E0B14A87C1CAFB7F6B5D95966D2096FE728EFFF69325C3CC9019FDF"
+    },
+    {
+      "id": "threat-other",
+      "fen": "|n3k3/8/8/8/8/8/8/|R3K3 w - - 0 1",
+      "traceSha256": "FEBBED2449E8BC5C53B7439E726BF9AB25AF18531F1F5AA6CE2945516CC94459"
+    },
+    {
+      "id": "threat-cross-layer",
+      "fen": "|n3k3/8/8/8/8/8/8/R3K3 w - - 0 1",
+      "traceSha256": "E5B439224F0BAF54C13A506AE0B6551960F773DA8FE86C715DDA98ED4C89CE52"
+    },
+    {
+      "id": "global-board-swap",
+      "fen": "4|k3/8/8/8/8/8/4|P3/4|K3 w - - 0 1",
+      "traceSha256": "807C7F9EFC3801A63F9CDA59DBC8EAA92E6EAABA5E7D2E0CAF828BFCBC19AF5A"
+    },
+    {
+      "id": "local-layer-mutation",
+      "fen": "4k3/8/8/8/8/8/4|P3/4K3 w - - 0 1",
+      "traceSha256": "EB8F70F1413F85C4FE7B455248274D8F58AF4ED30082ABE92FEF8DD87A65D13E"
+    }
+  ]
+}
