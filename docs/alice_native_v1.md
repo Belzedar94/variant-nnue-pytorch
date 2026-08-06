@@ -34,15 +34,31 @@ checkpoint is float32-only and has exact tensor names, shapes, and C-order axes.
 Quantization uses the exact binary32 value, round-to-nearest with ties to even,
 symmetric integer ranges, and no saturation.
 
-`alice_native_export_v1.py` contains the canonical chunk quantizer.
-`alice_native_verify_v1.py` deliberately duplicates the tensor scales and
-derives rounding from IEEE-754 fields using integer rational arithmetic. It
-does not import the exporter. Qualify both paths with:
+`alice_native_export_v1.py` validates the complete Safetensors inventory,
+metadata, shapes, float32 payloads, quantization domains, and dense arithmetic
+envelopes. It performs separate preflight and write passes, compares both
+passes, structurally rereads the 220,315,747-byte wire, and publishes a new
+network and canonical receipt without replacing existing artifacts.
+
+`alice_native_verify_v1.py` deliberately duplicates the tensor table, wire
+order, and scales. It derives rounding from IEEE-754 fields using integer
+rational arithmetic and does not import the exporter. The verifier compares
+every checkpoint element with the wire on one stable network handle and
+reconstructs the complete receipt independently.
+
+Export and independently verify one frozen checkpoint with:
 
 ```text
-python -m unittest tests.test_alice_native_quant_v1
+python alice_native_export_v1.py checkpoint.safetensors output.nnue --receipt output.receipt.json --exporter-revision <40-character-commit>
+python alice_native_verify_v1.py checkpoint.safetensors output.nnue output.receipt.json
+```
+
+Qualify the trace, integer inference, export, and verification paths with:
+
+```text
+python -m unittest discover -v
 ```
 
 The historical model and serializer are not compatible with these contracts.
-Native checkpoint export, parameter loading, and inference remain unavailable
-until their later exact-parity gates are implemented.
+Active engine loading and search evaluation remain unavailable until the
+loader, engine inference, and cross-runtime exact-parity gates are implemented.
