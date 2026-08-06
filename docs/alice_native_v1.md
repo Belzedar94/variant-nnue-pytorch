@@ -25,3 +25,24 @@ The current binary record loader cannot preserve Alice board identity. A
 versioned Alice record with lossless layers, rules identity, and provenance
 must land and pass record round-trip qualification before training can use
 these features.
+
+## N7 checkpoint and quantization contracts
+
+The `contracts/alice` directory freezes the canonical
+`alice-native-checkpoint-v1` and `alice-native-quant-v1` identities. The export
+checkpoint is float32-only and has exact tensor names, shapes, and C-order axes.
+Quantization uses the exact binary32 value, round-to-nearest with ties to even,
+symmetric integer ranges, and no saturation.
+
+`alice_native_export_v1.py` contains the canonical chunk quantizer.
+`alice_native_verify_v1.py` deliberately duplicates the tensor scales and
+derives rounding from IEEE-754 fields using integer rational arithmetic. It
+does not import the exporter. Qualify both paths with:
+
+```text
+python -m unittest tests.test_alice_native_quant_v1
+```
+
+The historical model and serializer are not compatible with these contracts.
+Native checkpoint export, parameter loading, and inference remain unavailable
+until their later exact-parity gates are implemented.
