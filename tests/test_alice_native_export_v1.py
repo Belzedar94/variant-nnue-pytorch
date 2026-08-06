@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 from collections import Counter
 import gc
 import hashlib
@@ -27,6 +28,11 @@ from alice_native_export_v1 import (
     _validate_dense_envelopes,
     export_source,
     validate_source,
+)
+from alice_native_verify_v1 import (
+    AliceNativeVerificationError,
+    SafeTensorVerificationSource,
+    verify_source_against_wire,
 )
 
 
@@ -119,6 +125,19 @@ def _zero_dense_tensors() -> dict[str, np.ndarray]:
 
 
 class AliceNativeExportTests(unittest.TestCase):
+    def test_independent_verifier_does_not_import_export_implementation(self) -> None:
+        verifier_path = Path(__file__).resolve().parents[1] / "alice_native_verify_v1.py"
+        tree = ast.parse(verifier_path.read_text(encoding="utf-8"))
+        imported_modules: list[str] = []
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                imported_modules.extend(alias.name for alias in node.names)
+            elif isinstance(node, ast.ImportFrom) and node.module is not None:
+                imported_modules.append(node.module)
+        self.assertFalse(
+            any(module.startswith("alice_native_export") for module in imported_modules)
+        )
+
     def test_manifest_identity_is_frozen(self) -> None:
         raw = MANIFEST_PATH.read_bytes()
         self.assertEqual(raw[-1:], b"\n")
@@ -239,9 +258,16 @@ class AliceNativeExportTests(unittest.TestCase):
                 self.assertEqual(source.dtype("sample"), "F32")
                 complete = np.concatenate(list(source.iter_chunks("sample")), axis=0).copy()
                 stack = next(source.iter_chunks("sample", stack=1)).copy()
+            with SafeTensorVerificationSource(path) as source:
+                verified_complete = np.concatenate(
+                    list(source.iter_chunks("sample")), axis=0
+                ).copy()
+                verified_stack = next(source.iter_chunks("sample", stack=1)).copy()
             self.assertTrue(np.array_equal(complete, tensor))
             self.assertTrue(np.array_equal(stack, tensor[1]))
-            del complete, stack, tensor
+            self.assertTrue(np.array_equal(verified_complete, tensor))
+            self.assertTrue(np.array_equal(verified_stack, tensor[1]))
+            del complete, stack, tensor, verified_complete, verified_stack
             gc.collect()
 
     def test_full_zero_export_has_canonical_bytes_and_receipt(self) -> None:
@@ -284,6 +310,38 @@ class AliceNativeExportTests(unittest.TestCase):
                     for entry in tensor_receipts.values()
                 )
             )
+
+            verification = verify_source_against_wire(
+                VirtualZeroCheckpoint(),
+                network,
+                receipt_path,
+                checkpoint_sha256="A" * 64,
+            )
+            self.assertEqual(verification["networkSha256"], expected_sha256)
+            self.assertEqual(verification["tensorCount"], 11)
+            self.assertEqual(verification["mismatchCount"], 0)
+
+            receipt_path.write_bytes(json.dumps(receipt, indent=2).encode("ascii"))
+            with self.assertRaisesRegex(AliceNativeVerificationError, "not canonical JSON"):
+                verify_source_against_wire(
+                    VirtualZeroCheckpoint(),
+                    network,
+                    receipt_path,
+                    checkpoint_sha256="A" * 64,
+                )
+            receipt_path.write_bytes(raw_receipt)
+
+            with network.open("r+b") as destination:
+                destination.seek(0)
+                destination.write(b"\x00")
+                destination.flush()
+            with self.assertRaises(AliceNativeVerificationError):
+                verify_source_against_wire(
+                    VirtualZeroCheckpoint(),
+                    network,
+                    receipt_path,
+                    checkpoint_sha256="A" * 64,
+                )
 
 
 if __name__ == "__main__":
