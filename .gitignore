@@ -2,6 +2,7 @@ __pycache__/
 env/
 build/
 logs/
+.scratch/
 venv*
 
 # Compiled data loader artifacts

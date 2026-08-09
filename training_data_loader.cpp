@@ -11,6 +11,7 @@
 
 #include "lib/nnue_training_data_formats.h"
 #include "lib/nnue_training_data_stream.h"
+#include "lib/alice_v2_training_data.h"
 #include "lib/rng.h"
 
 #if defined (__x86_64__)
@@ -306,6 +307,128 @@ struct HalfKAv2Factorized {
     }
 };
 
+struct AliceHalfKAv2HmRelV1 {
+    static constexpr int INPUTS = alice_v2::FeatureDimensions;
+    static constexpr int MAX_ACTIVE_FEATURES = alice_v2::MaxActiveFeatures;
+    static constexpr std::array<int, 64> KING_BUCKETS = {
+        28, 29, 30, 31, 31, 30, 29, 28,
+        24, 25, 26, 27, 27, 26, 25, 24,
+        20, 21, 22, 23, 23, 22, 21, 20,
+        16, 17, 18, 19, 19, 18, 17, 16,
+        12, 13, 14, 15, 15, 14, 13, 12,
+         8,  9, 10, 11, 11, 10,  9,  8,
+         4,  5,  6,  7,  7,  6,  5,  4,
+         0,  1,  2,  3,  3,  2,  1,  0,
+    };
+
+    static int feature_index(int perspective, std::uint8_t cell, int square, int kingSquare, int kingBoard)
+    {
+        const int piece = cell & 0x0F;
+        const int pieceType = piece & 7;
+        const int pieceColor = piece >= 8;
+        const int plane = pieceType == 6 ? 10 : 2 * (pieceType - 1) + (pieceColor != perspective);
+        const int verticalFlip = 56 * perspective;
+        const int horizontalMirror = kingSquare % 8 < 4 ? 7 : 0;
+        const int orientedSquare = square ^ verticalFlip ^ horizontalMirror;
+        const int relation = ((cell >> 4) & 1) != kingBoard;
+        const int bucket = KING_BUCKETS[kingSquare ^ verticalFlip];
+        const int index = orientedSquare + 64 * plane + 704 * relation + 1408 * bucket;
+        if (index < 0 || index >= INPUTS)
+            throw std::runtime_error("Alice v2 feature index is outside the sealed dimension");
+        return index;
+    }
+
+    static int fill_features_sparse(const alice_v2::Entry& entry, int* features, float* values, int perspective)
+    {
+        const int kingCode = perspective == 0 ? 6 : 14;
+        int kingSquare = -1;
+        int kingBoard = -1;
+        for (int square = 0; square < 64; ++square)
+            if ((entry.cells[square] & 0x0F) == kingCode)
+            {
+                kingSquare = square;
+                kingBoard = (entry.cells[square] >> 4) & 1;
+                break;
+            }
+        if (kingSquare < 0)
+            throw std::runtime_error("Alice v2 feature extraction cannot find the perspective king");
+
+        std::array<int, MAX_ACTIVE_FEATURES> sorted{};
+        int count = 0;
+        for (int square = 0; square < 64; ++square)
+        {
+            const auto cell = entry.cells[square];
+            if (cell == 0)
+                continue;
+            if (count == MAX_ACTIVE_FEATURES)
+                throw std::runtime_error("Alice v2 active feature capacity exceeded");
+            sorted[count++] = feature_index(perspective, cell, square, kingSquare, kingBoard);
+        }
+        std::sort(sorted.begin(), sorted.begin() + count);
+        for (int i = 0; i < count; ++i)
+        {
+            features[i] = sorted[i];
+            values[i] = 1.0f;
+        }
+        return count;
+    }
+};
+
+// Explicit auxiliary adapter for the board-blind run2rl corpus.  Each legacy
+// feature contributes half to SAME and half to OTHER.  Training code using
+// this alias must symmetrize the relation rows after every optimizer step;
+// native v2 training never enters this path.
+struct AliceLegacyCollapsedV1 {
+    static constexpr int INPUTS = alice_v2::FeatureDimensions;
+    static constexpr int MAX_ACTIVE_FEATURES = 2 * alice_v2::MaxActiveFeatures;
+
+    static int base_feature_index(Color perspective, Piece piece, Square square, Square kingSquare)
+    {
+        const int perspectiveIndex = perspective == Color::Black;
+        const int pieceType = static_cast<int>(type_of(piece));
+        const int pieceColor = color_of(piece) == Color::Black;
+        const int plane = pieceType == static_cast<int>(PieceType::King)
+                        ? 10 : 2 * pieceType + (pieceColor != perspectiveIndex);
+        const int rawSquare = static_cast<int>(square);
+        const int rawKing = static_cast<int>(kingSquare);
+        const int verticalFlip = 56 * perspectiveIndex;
+        const int horizontalMirror = rawKing % 8 < 4 ? 7 : 0;
+        const int orientedSquare = rawSquare ^ verticalFlip ^ horizontalMirror;
+        const int bucket = AliceHalfKAv2HmRelV1::KING_BUCKETS[rawKing ^ verticalFlip];
+        const int index = orientedSquare + 64 * plane + 1408 * bucket;
+        if (index < 0 || index + 704 >= INPUTS)
+            throw std::runtime_error("Legacy-collapsed Alice feature index is outside the v2 dimension");
+        return index;
+    }
+
+    static std::pair<int, int> fill_features_sparse(const TrainingDataEntry& entry, int* features, float* values, Color perspective)
+    {
+        const auto& position = entry.pos;
+        const auto kingSquare = position.kingSquare(perspective);
+        std::array<std::pair<int, float>, MAX_ACTIVE_FEATURES> sorted{};
+        int count = 0;
+        for (Square square = Square::MIN; square <= Square::MAX; ++square)
+        {
+            const auto piece = position.pieceAt(square);
+            if (piece == Piece::None)
+                continue;
+            if (count + 2 > MAX_ACTIVE_FEATURES)
+                throw std::runtime_error("Legacy-collapsed Alice active feature capacity exceeded");
+            const int same = base_feature_index(perspective, piece, square, kingSquare);
+            sorted[count++] = {same, 0.5f};
+            sorted[count++] = {same + 704, 0.5f};
+        }
+        std::sort(sorted.begin(), sorted.begin() + count,
+                  [](const auto& left, const auto& right) { return left.first < right.first; });
+        for (int index = 0; index < count; ++index)
+        {
+            features[index] = sorted[index].first;
+            values[index] = sorted[index].second;
+        }
+        return {count, INPUTS};
+    }
+};
+
 template <typename T, typename... Ts>
 struct FeatureSet
 {
@@ -411,6 +534,101 @@ private:
             FeatureSet<Ts...>::fill_features_sparse(e, black + offset, black_values + offset, Color::Black)
             .first;
     }
+};
+
+struct AliceV2SparseBatch
+{
+    static constexpr bool IS_BATCH = true;
+
+    explicit AliceV2SparseBatch(const std::vector<alice_v2::Entry>& entries)
+    {
+        num_inputs = AliceHalfKAv2HmRelV1::INPUTS;
+        size = static_cast<int>(entries.size());
+        is_white = new float[size];
+        outcome = new float[size];
+        score = new float[size];
+        white = new int[size * AliceHalfKAv2HmRelV1::MAX_ACTIVE_FEATURES];
+        black = new int[size * AliceHalfKAv2HmRelV1::MAX_ACTIVE_FEATURES];
+        white_values = new float[size * AliceHalfKAv2HmRelV1::MAX_ACTIVE_FEATURES];
+        black_values = new float[size * AliceHalfKAv2HmRelV1::MAX_ACTIVE_FEATURES];
+        psqt_indices = new int[size];
+        layer_stack_indices = new int[size];
+        num_active_white_features = 0;
+        num_active_black_features = 0;
+        max_active_features = AliceHalfKAv2HmRelV1::MAX_ACTIVE_FEATURES;
+
+        const auto slots = static_cast<std::size_t>(size) * max_active_features;
+        std::fill(white, white + slots, -1);
+        std::fill(black, black + slots, -1);
+        std::fill(white_values, white_values + slots, 0.0f);
+        std::fill(black_values, black_values + slots, 0.0f);
+
+        for (int i = 0; i < size; ++i)
+        {
+            const auto& entry = entries[i];
+            is_white[i] = static_cast<float>(entry.sideToMove == 0);
+            outcome[i] = (entry.result + 1.0f) / 2.0f;
+            score[i] = entry.score;
+            psqt_indices[i] = (entry.piece_count() - 1) * 8 / alice_v2::MaxActiveFeatures;
+            layer_stack_indices[i] = psqt_indices[i];
+            const int offset = i * max_active_features;
+            num_active_white_features += AliceHalfKAv2HmRelV1::fill_features_sparse(
+                entry, white + offset, white_values + offset, 0);
+            num_active_black_features += AliceHalfKAv2HmRelV1::fill_features_sparse(
+                entry, black + offset, black_values + offset, 1);
+        }
+    }
+
+    int num_inputs;
+    int size;
+    float* is_white;
+    float* outcome;
+    float* score;
+    int num_active_white_features;
+    int num_active_black_features;
+    int max_active_features;
+    int* white;
+    int* black;
+    float* white_values;
+    float* black_values;
+    int* psqt_indices;
+    int* layer_stack_indices;
+
+    ~AliceV2SparseBatch()
+    {
+        delete[] is_white;
+        delete[] outcome;
+        delete[] score;
+        delete[] white;
+        delete[] black;
+        delete[] white_values;
+        delete[] black_values;
+        delete[] psqt_indices;
+        delete[] layer_stack_indices;
+    }
+};
+
+class AliceV2SparseStream
+{
+  public:
+    AliceV2SparseStream(const char* filename, int batchSize, bool cyclic) :
+        stream_(filename, cyclic), batchSize_(batchSize)
+    {
+        if (batchSize_ <= 0)
+            throw std::runtime_error("Alice v2 batch size must be positive");
+    }
+
+    AliceV2SparseBatch* next()
+    {
+        std::vector<alice_v2::Entry> entries;
+        entries.reserve(batchSize_);
+        stream_.fill(entries, batchSize_);
+        return entries.empty() ? nullptr : new AliceV2SparseBatch(entries);
+    }
+
+  private:
+    alice_v2::InputStream stream_;
+    int batchSize_;
 };
 
 struct AnyStream
@@ -615,6 +833,50 @@ std::function<bool(const TrainingDataEntry&)> make_skip_predicate(bool filtered,
 
 extern "C" {
 
+    EXPORT AliceV2SparseStream* CDECL create_alice_v2_sparse_batch_stream(const char* feature_set_c, int concurrency, const char* filename, int batch_size, bool cyclic, bool filtered, int random_fen_skipping)
+    {
+        try
+        {
+            if (std::string_view(feature_set_c) != "AliceHalfKAv2_hm_Rel-v1")
+                throw std::runtime_error("Unknown Alice v2 feature set");
+            if (concurrency < 1)
+                throw std::runtime_error("Alice v2 loader concurrency must be at least one");
+            if (filtered || random_fen_skipping)
+                throw std::runtime_error("Alice v2 smoke loader forbids filtering and random skipping");
+            return new AliceV2SparseStream(filename, batch_size, cyclic);
+        }
+        catch (const std::exception& error)
+        {
+            fprintf(stderr, "Alice v2 loader create failed: %s\n", error.what());
+            return nullptr;
+        }
+    }
+
+    EXPORT void CDECL destroy_alice_v2_sparse_batch_stream(AliceV2SparseStream* stream)
+    {
+        delete stream;
+    }
+
+    EXPORT AliceV2SparseBatch* CDECL fetch_next_alice_v2_sparse_batch(AliceV2SparseStream* stream)
+    {
+        if (!stream)
+            return nullptr;
+        try
+        {
+            return stream->next();
+        }
+        catch (const std::exception& error)
+        {
+            fprintf(stderr, "Alice v2 loader fetch failed: %s\n", error.what());
+            return nullptr;
+        }
+    }
+
+    EXPORT void CDECL destroy_alice_v2_sparse_batch(AliceV2SparseBatch* batch)
+    {
+        delete batch;
+    }
+
     EXPORT Stream<SparseBatch>* CDECL create_sparse_batch_stream(const char* feature_set_c, int concurrency, const char* filename, int batch_size, bool cyclic, bool filtered, int random_fen_skipping)
     {
         auto skipPredicate = make_skip_predicate(filtered, random_fen_skipping);
@@ -643,6 +905,10 @@ extern "C" {
         else if (feature_set == "HalfKAv2^")
         {
             return new FeaturedBatchStream<FeatureSet<HalfKAv2Factorized>, SparseBatch>(concurrency, filename, batch_size, cyclic, skipPredicate);
+        }
+        else if (feature_set == "AliceHalfKAv2_hm_Rel-v1@legacy-collapsed")
+        {
+            return new FeaturedBatchStream<FeatureSet<AliceLegacyCollapsedV1>, SparseBatch>(concurrency, filename, batch_size, cyclic, skipPredicate);
         }
         fprintf(stderr, "Unknown feature_set %s\n", feature_set_c);
         return nullptr;

@@ -6,11 +6,32 @@ import sys
 import glob
 from torch.utils.data import Dataset
 
-local_dllpath = [n for n in glob.glob('./*training_data_loader.*') if n.endswith('.so') or n.endswith('.dll') or n.endswith('.dylib')]
+configured_dll = os.environ.get('NNUE_TRAINING_DATA_LOADER')
+local_dllpath = ([configured_dll] if configured_dll else []) + [
+    n for n in glob.glob('./*training_data_loader.*')
+    if n.endswith('.so') or n.endswith('.dll') or n.endswith('.dylib')
+]
+local_dllpath = [n for n in local_dllpath if n and os.path.isfile(n)]
 if not local_dllpath:
-    print('Cannot find data_loader shared library.')
-    sys.exit(1)
+    raise RuntimeError(
+        'Cannot find the training-data loader shared library. Set '
+        'NNUE_TRAINING_DATA_LOADER to an explicit qualified build.'
+    )
 dllpath = os.path.abspath(local_dllpath[0])
+_dll_directory_handles = []
+if os.name == 'nt' and hasattr(os, 'add_dll_directory'):
+    _dll_candidates = [os.path.dirname(dllpath)] + os.environ.get('PATH', '').split(os.pathsep)
+    _dll_seen = set()
+    for _dll_directory in _dll_candidates:
+        if not _dll_directory:
+            continue
+        _dll_resolved = os.path.abspath(_dll_directory)
+        if _dll_resolved.lower() in _dll_seen or not os.path.isdir(_dll_resolved):
+            continue
+        _dll_seen.add(_dll_resolved.lower())
+        if (_dll_resolved == os.path.dirname(dllpath)
+                or os.path.isfile(os.path.join(_dll_resolved, 'libwinpthread-1.dll'))):
+            _dll_directory_handles.append(os.add_dll_directory(_dll_resolved))
 dll = ctypes.cdll.LoadLibrary(dllpath)
 
 class SparseBatch(ctypes.Structure):
@@ -45,6 +66,7 @@ class SparseBatch(ctypes.Structure):
         return us, them, white_indices, white_values, black_indices, black_values, outcome, score, psqt_indices, layer_stack_indices
 
 SparseBatchPtr = ctypes.POINTER(SparseBatch)
+ALICE_V2_FEATURE_SET = 'AliceHalfKAv2_hm_Rel-v1'
 
 
 class TrainingDataProvider:
@@ -85,6 +107,11 @@ class TrainingDataProvider:
             filtered,
             random_fen_skipping
         )
+        if not self.stream:
+            raise RuntimeError(
+                f'Unable to create training-data stream for {feature_set!r} '
+                f'from {filename!r}'
+            )
 
     def __iter__(self):
         return self
@@ -122,6 +149,23 @@ fetch_next_sparse_batch.restype = SparseBatchPtr
 fetch_next_sparse_batch.argtypes = [ctypes.c_void_p]
 destroy_sparse_batch = dll.destroy_sparse_batch
 
+try:
+    create_alice_v2_sparse_batch_stream = dll.create_alice_v2_sparse_batch_stream
+    create_alice_v2_sparse_batch_stream.restype = ctypes.c_void_p
+    create_alice_v2_sparse_batch_stream.argtypes = create_sparse_batch_stream.argtypes
+
+    destroy_alice_v2_sparse_batch_stream = dll.destroy_alice_v2_sparse_batch_stream
+    destroy_alice_v2_sparse_batch_stream.argtypes = [ctypes.c_void_p]
+
+    fetch_next_alice_v2_sparse_batch = dll.fetch_next_alice_v2_sparse_batch
+    fetch_next_alice_v2_sparse_batch.restype = SparseBatchPtr
+    fetch_next_alice_v2_sparse_batch.argtypes = [ctypes.c_void_p]
+
+    destroy_alice_v2_sparse_batch = dll.destroy_alice_v2_sparse_batch
+    destroy_alice_v2_sparse_batch.argtypes = [SparseBatchPtr]
+except AttributeError:
+    create_alice_v2_sparse_batch_stream = None
+
 
 class SparseBatchProvider(TrainingDataProvider):
     def __init__(self, feature_set, filename, batch_size, cyclic=True, num_workers=1, filtered=False, random_fen_skipping=0, device='cpu'):
@@ -131,6 +175,27 @@ class SparseBatchProvider(TrainingDataProvider):
             destroy_sparse_batch_stream,
             fetch_next_sparse_batch,
             destroy_sparse_batch,
+            filename,
+            cyclic,
+            num_workers,
+            batch_size,
+            filtered,
+            random_fen_skipping,
+            device)
+
+
+class AliceV2SparseBatchProvider(TrainingDataProvider):
+    def __init__(self, feature_set, filename, batch_size, cyclic=True, num_workers=1, filtered=False, random_fen_skipping=0, device='cpu'):
+        if create_alice_v2_sparse_batch_stream is None:
+            raise RuntimeError(
+                'The loaded training_data_loader does not expose the Alice v2 ABI'
+            )
+        super(AliceV2SparseBatchProvider, self).__init__(
+            feature_set,
+            create_alice_v2_sparse_batch_stream,
+            destroy_alice_v2_sparse_batch_stream,
+            fetch_next_alice_v2_sparse_batch,
+            destroy_alice_v2_sparse_batch,
             filename,
             cyclic,
             num_workers,
@@ -152,7 +217,8 @@ class SparseBatchDataset(torch.utils.data.IterableDataset):
     self.device = device
 
   def __iter__(self):
-    return SparseBatchProvider(self.feature_set, self.filename, self.batch_size, cyclic=self.cyclic, num_workers=self.num_workers, filtered=self.filtered, random_fen_skipping=self.random_fen_skipping, device=self.device)
+    provider_cls = AliceV2SparseBatchProvider if self.feature_set == ALICE_V2_FEATURE_SET else SparseBatchProvider
+    return provider_cls(self.feature_set, self.filename, self.batch_size, cyclic=self.cyclic, num_workers=self.num_workers, filtered=self.filtered, random_fen_skipping=self.random_fen_skipping, device=self.device)
 
 class FixedNumBatchesDataset(Dataset):
   def __init__(self, dataset, num_batches):

@@ -12,8 +12,9 @@ of feature block classes in that module.
 import halfkp
 import halfka
 import halfka_v2
+import alice_v2_feature
 
-_feature_modules = [halfkp, halfka, halfka_v2]
+_feature_modules = [halfkp, halfka, halfka_v2, alice_v2_feature]
 
 _feature_blocks_by_name = dict()
 
