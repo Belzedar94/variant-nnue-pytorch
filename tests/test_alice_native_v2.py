@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import unittest
+from pathlib import Path
+import struct
+import tempfile
 
-from alice_native_v2 import M512, S256, WIRE_HEADER
+from alice_native_v2 import M512, S256, WIRE_HEADER, export_zero_fixture, verify_fixture
 
 
 class AliceNativeV2Tests(unittest.TestCase):
@@ -29,6 +32,27 @@ class AliceNativeV2Tests(unittest.TestCase):
                 self.assertEqual(manifest["features"]["pieceSquare"]["dimensions"], 45_056)
                 self.assertIsNone(manifest["features"]["threat"])
                 self.assertIsNone(manifest["features"]["pair"])
+
+    def test_zero_fixture_is_loadable_and_component_hashes_are_not_zero(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "zero.nnue"
+            receipt = export_zero_fixture(path, S256)
+            self.assertEqual(receipt, verify_fixture(path))
+            with path.open("rb") as stream:
+                stream.seek(WIRE_HEADER.size + S256.manifest()["manifestBytes"])
+                self.assertEqual(struct.unpack("<I", stream.read(4))[0], S256.feature_transformer_hash)
+                stream.seek(S256.feature_bytes - 4, 1)
+                self.assertEqual(struct.unpack("<I", stream.read(4))[0], S256.dense_hash)
+
+    def test_fixture_component_hash_corruption_rejects(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "zero.nnue"
+            export_zero_fixture(path, S256)
+            with path.open("r+b") as stream:
+                stream.seek(WIRE_HEADER.size + S256.manifest()["manifestBytes"])
+                stream.write(b"\0\0\0\0")
+            with self.assertRaisesRegex(ValueError, "feature hash"):
+                verify_fixture(path)
 
 
 if __name__ == "__main__":

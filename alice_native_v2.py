@@ -18,6 +18,13 @@ WIRE_VERSION = 0xA11CE201
 WIRE_HEADER = struct.Struct("<8sIIQII")
 TENSOR_LAYOUT_ID = "alice-native-compact-tensors-v1"
 QUANTIZATION_ID = "alice-native-piece-i16-psqt-i32-dense-i8-v1"
+QUANTIZATION_CONTRACT_SHA256 = (
+    "561B9040F0FC33A36DC05EDC700C9F40130D0B467EF78E957BAA743BB2EEC14F"
+)
+CHECKPOINT_ADAPTER_ID = "alice-native-checkpoint-v2-m512-expanded-v1"
+CHECKPOINT_ADAPTER_SHA256 = (
+    "5B925781C27B6DF05824BCC79D8CBD46685A130C1608ED3A645EC62A55A808B2"
+)
 RULES_ID = "alice-rules-v1"
 KING_BUCKET_REVISION = "halfkav2-hm-32-v1"
 ORIENTATION_REVISION = "halfkav2-hm-v1"
@@ -57,6 +64,26 @@ class CompactArchitecture:
     @property
     def dense_input(self) -> int:
         return 2 * self.transformer_width
+
+    @property
+    def feature_transformer_hash(self) -> int:
+        return PIECE_SQUARE_HASH ^ self.dense_input
+
+    @property
+    def dense_hash(self) -> int:
+        previous = 0xEC42E90D ^ self.dense_input
+        for outputs in (self.hidden1, self.hidden2, self.output):
+            layer_hash = (0xCC03DAE4 + outputs) & 0xFFFFFFFF
+            layer_hash ^= previous >> 1
+            layer_hash ^= (previous << 31) & 0xFFFFFFFF
+            if outputs != self.output:
+                layer_hash = (layer_hash + 0x538D24C7) & 0xFFFFFFFF
+            previous = layer_hash
+        return previous
+
+    @property
+    def composite_hash(self) -> int:
+        return self.feature_transformer_hash ^ self.dense_hash
 
     @property
     def feature_bytes(self) -> int:
@@ -106,6 +133,20 @@ class CompactArchitecture:
     def _semantic_manifest(self) -> dict:
         return {
             "architecture": self.profile,
+            "checkpointAdapter": (
+                {
+                    "format": CHECKPOINT_ADAPTER_ID,
+                    "sha256": CHECKPOINT_ADAPTER_SHA256,
+                }
+                if self.profile == "AliceNative-v2-M512"
+                else None
+            ),
+            "componentHashes": {
+                "composite": f"{self.composite_hash:08X}",
+                "dense": f"{self.dense_hash:08X}",
+                "featureTransformer": f"{self.feature_transformer_hash:08X}",
+                "pieceSquare": f"{PIECE_SQUARE_HASH:08X}",
+            },
             "dense": {
                 "input": self.dense_input,
                 "hidden": [self.hidden1, self.hidden2],
@@ -131,6 +172,7 @@ class CompactArchitecture:
                 "psqtBuckets": self.psqt_buckets,
             },
             "quantization": QUANTIZATION_ID,
+            "quantizationContractSha256": QUANTIZATION_CONTRACT_SHA256,
             "rules": RULES_ID,
             "tensorEncoding": "raw",
             "tensorLayout": TENSOR_LAYOUT_ID,
@@ -199,7 +241,15 @@ def export_zero_fixture(path: str | Path, architecture: CompactArchitecture) -> 
     with target.open("wb") as stream:
         stream.write(header)
         stream.write(encoded_manifest)
-        _write_zeros(stream, architecture.payload_bytes, payload_digest)
+        feature_hash = struct.pack("<I", architecture.feature_transformer_hash)
+        stream.write(feature_hash)
+        payload_digest.update(feature_hash)
+        _write_zeros(stream, architecture.feature_bytes - 4, payload_digest)
+        dense_hash = struct.pack("<I", architecture.dense_hash)
+        for _ in range(architecture.layer_stacks):
+            stream.write(dense_hash)
+            payload_digest.update(dense_hash)
+            _write_zeros(stream, architecture.dense_stack_bytes - 4, payload_digest)
     receipt = verify_fixture(target)
     receipt["payloadSha256"] = payload_digest.hexdigest().upper()
     return receipt
@@ -222,6 +272,26 @@ def verify_fixture(path: str | Path) -> dict:
         manifest = json.loads(encoded_manifest)
         if manifest["payloadBytes"] != payload_size:
             raise ValueError("Manifest and wire payload sizes disagree")
+        profile = manifest.get("architecture")
+        architecture = {
+            S256.profile: S256,
+            M512.profile: M512,
+        }.get(profile)
+        if architecture is None or architecture.payload_bytes != payload_size:
+            raise ValueError("Unknown Alice v2 fixture architecture")
+        payload_start = stream.tell()
+        observed_feature_hash = struct.unpack(
+            "<I", stream.read(4)
+        )[0]
+        if observed_feature_hash != architecture.feature_transformer_hash:
+            raise ValueError("Alice v2 fixture feature hash mismatch")
+        stream.seek(architecture.feature_bytes - 4, 1)
+        for stack in range(architecture.layer_stacks):
+            observed_dense_hash = struct.unpack("<I", stream.read(4))[0]
+            if observed_dense_hash != architecture.dense_hash:
+                raise ValueError(f"Alice v2 fixture dense hash mismatch at stack {stack}")
+            stream.seek(architecture.dense_stack_bytes - 4, 1)
+        stream.seek(payload_start)
         payload_digest = hashlib.sha256()
         remaining = payload_size
         while remaining:
