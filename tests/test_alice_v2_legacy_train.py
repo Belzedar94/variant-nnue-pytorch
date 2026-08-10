@@ -4,6 +4,7 @@ import importlib.util
 from pathlib import Path
 import sys
 import unittest
+from unittest import mock
 
 import torch
 
@@ -13,6 +14,7 @@ if str(ROOT) not in sys.path:
 
 from alice_native_v2 import M512
 from alice_v2_model import CompactAliceV2NNUE
+import alice_v2_legacy_train as legacy_train
 from alice_v2_legacy_train import (
     DEFAULT_LAMBDA,
     PIECE_SQUARE_DIMENSIONS,
@@ -154,6 +156,23 @@ class AliceV2LegacyTrainTests(unittest.TestCase):
         values = torch.tensor([[float("nan"), 0.0]], dtype=torch.float32)
         with self.assertRaises(TrainingError):
             module(indices, values)
+
+    def test_training_provider_is_cyclic_but_budget_remains_external(self) -> None:
+        path = Path("sealed-train-role.bin")
+        device = torch.device("cuda")
+        sentinel = object()
+        with mock.patch.object(legacy_train, "_provider", return_value=sentinel) as provider:
+            actual = legacy_train._training_provider(
+                path, 4096, device, legacy_train.LEGACY_FEATURE
+            )
+        self.assertIs(actual, sentinel)
+        provider.assert_called_once_with(
+            path,
+            4096,
+            device,
+            legacy_train.LEGACY_FEATURE,
+            cyclic=True,
+        )
 
     def test_legacy_loss_matches_historical_formula(self) -> None:
         output = torch.tensor([[0.25], [-0.75]])

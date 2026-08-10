@@ -470,7 +470,14 @@ def _configure_loader() -> dict[str, object]:
     }
 
 
-def _provider(path: Path, batch_size: int, device: torch.device, feature: str = LEGACY_FEATURE):
+def _provider(
+    path: Path,
+    batch_size: int,
+    device: torch.device,
+    feature: str = LEGACY_FEATURE,
+    *,
+    cyclic: bool = False,
+):
     _configure_loader()
     import nnue_dataset
 
@@ -478,12 +485,22 @@ def _provider(path: Path, batch_size: int, device: torch.device, feature: str = 
         feature,
         str(path),
         batch_size,
-        cyclic=False,
+        cyclic=cyclic,
         num_workers=1,
         filtered=False,
         random_fen_skipping=0,
         device=str(device),
     )
+
+
+def _training_provider(
+    path: Path, batch_size: int, device: torch.device, feature: str = LEGACY_FEATURE
+):
+    # The sealed loop consumes exactly the role budget.  Keeping the native
+    # prefetch stream cyclic prevents its worker from entering the parallel
+    # reader's EOF teardown while Python still owns the stream.  No repeated
+    # record reaches the model because the loop count is fixed independently.
+    return _provider(path, batch_size, device, feature, cyclic=True)
 
 
 def _slice_batch(batch: tuple[Tensor, ...], count: int) -> tuple[Tensor, ...]:
@@ -915,7 +932,9 @@ def train(args: argparse.Namespace) -> dict[str, object]:
 
     stop_update = args.stop_after_updates or args.pilot_updates
     _require(start_update < stop_update <= args.pilot_updates, "invalid stop update")
-    provider = _provider(args.train_role, args.physical_batch_size, device, LEGACY_FEATURE)
+    provider = _training_provider(
+        args.train_role, args.physical_batch_size, device, LEGACY_FEATURE
+    )
     for _ in range(consumed_microbatches):
         try:
             next(provider)
