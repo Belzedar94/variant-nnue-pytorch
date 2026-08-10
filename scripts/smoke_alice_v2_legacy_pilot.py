@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import os
@@ -19,7 +20,43 @@ import torch  # noqa: E402
 import alice_v2_legacy_train as training  # noqa: E402
 
 
-SCHEMA = "ALICE_V2_TIED_LEGACY_PREFLIGHT_V1"
+SCHEMA = "ALICE_V2_TIED_LEGACY_PREFLIGHT_V2"
+
+
+def _tree_hash(prefix: str, value: object, digest: "hashlib._Hash") -> None:
+    digest.update(prefix.encode("utf-8") + b"\0")
+    if isinstance(value, torch.Tensor):
+        training._tensor_hash(prefix, value, digest)
+        return
+    if isinstance(value, dict):
+        digest.update(b"dict\0")
+        for key in sorted(value, key=lambda item: str(item)):
+            _tree_hash(f"{prefix}.{key}", value[key], digest)
+        return
+    if isinstance(value, (list, tuple)):
+        digest.update(type(value).__name__.encode("ascii") + b"\0")
+        for index, item in enumerate(value):
+            _tree_hash(f"{prefix}[{index}]", item, digest)
+        return
+    digest.update(
+        json.dumps(value, sort_keys=True, ensure_ascii=True, allow_nan=False).encode("utf-8")
+        + b"\0"
+    )
+
+
+def _object_sha256(prefix: str, value: object) -> str:
+    digest = hashlib.sha256()
+    _tree_hash(prefix, value, digest)
+    return digest.hexdigest().upper()
+
+
+def _gradient_sha256(model: torch.nn.Module) -> str:
+    gradients = {
+        name: parameter.grad.detach()
+        for name, parameter in model.named_parameters()
+        if parameter.grad is not None
+    }
+    return _object_sha256("gradients", gradients)
 
 
 def _one_update(args: argparse.Namespace, device: torch.device) -> dict[str, object]:
@@ -39,6 +76,10 @@ def _one_update(args: argparse.Namespace, device: torch.device) -> dict[str, obj
     )
     if device.type == "cuda":
         torch.cuda.reset_peak_memory_stats(device)
+        free_before, total_memory = torch.cuda.mem_get_info(device)
+    else:
+        free_before = None
+        total_memory = None
 
     optimizer.zero_grad(set_to_none=True)
     losses: list[float] = []
@@ -67,6 +108,7 @@ def _one_update(args: argparse.Namespace, device: torch.device) -> dict[str, obj
         all(value > 0.0 and math.isfinite(value) for value in gradient_norms.values()),
         "preflight gradients are zero or non-finite",
     )
+    gradient_sha256 = _gradient_sha256(model)
     optimizer.step()
     training._clip_dense(model)
     training._require(
@@ -85,19 +127,45 @@ def _one_update(args: argparse.Namespace, device: torch.device) -> dict[str, obj
     )
     if device.type == "cuda":
         torch.cuda.synchronize(device)
+        peak_allocated = int(torch.cuda.max_memory_allocated(device))
+        peak_reserved = int(torch.cuda.max_memory_reserved(device))
+        free_after, _ = torch.cuda.mem_get_info(device)
+        training._require(
+            peak_allocated <= args.max_peak_cuda_allocated_bytes,
+            "preflight peak CUDA allocation exceeded its fail-closed cap",
+        )
+        training._require(
+            peak_reserved <= int(total_memory * args.max_peak_cuda_reserved_fraction),
+            "preflight peak CUDA reservation left insufficient device headroom",
+        )
+    else:
+        peak_allocated = None
+        peak_reserved = None
+        free_after = None
     return {
         "losses": losses,
         "gradient_norms": gradient_norms,
+        "gradient_sha256": gradient_sha256,
         "state_sha256": training.state_sha256(model),
-        "peak_cuda_allocated_bytes": (
-            int(torch.cuda.max_memory_allocated(device))
-            if device.type == "cuda"
-            else None
-        ),
+        "optimizer_sha256": _object_sha256("optimizer", optimizer.state_dict()),
+        "rng_sha256": _object_sha256("rng", training._rng_state(device)),
+        "peak_cuda_allocated_bytes": peak_allocated,
+        "peak_cuda_reserved_bytes": peak_reserved,
+        "cuda_total_memory_bytes": int(total_memory) if total_memory is not None else None,
+        "cuda_free_before_bytes": int(free_before) if free_before is not None else None,
+        "cuda_free_after_bytes": int(free_after) if free_after is not None else None,
     }
 
 
 def run(args: argparse.Namespace) -> dict[str, object]:
+    training._require(
+        args.max_peak_cuda_allocated_bytes > 0,
+        "preflight CUDA allocation cap must be positive",
+    )
+    training._require(
+        0.0 < args.max_peak_cuda_reserved_fraction <= 1.0,
+        "preflight CUDA reservation fraction must be in (0, 1]",
+    )
     training._require(args.loader.is_file(), "preflight loader is missing")
     training._require(
         training._sha256_file(args.loader) == args.loader_sha256.upper(),
@@ -133,6 +201,11 @@ def run(args: argparse.Namespace) -> dict[str, object]:
         first["losses"] == second["losses"],
         "two deterministic preflight updates produced different losses",
     )
+    for field in ("gradient_sha256", "optimizer_sha256", "rng_sha256"):
+        training._require(
+            first[field] == second[field],
+            f"two deterministic preflight updates produced different {field}",
+        )
     receipt = {
         "schema": SCHEMA,
         "passed": True,
@@ -140,12 +213,15 @@ def run(args: argparse.Namespace) -> dict[str, object]:
         "torch": torch.__version__,
         "cuda_runtime": torch.version.cuda,
         "gpu": torch.cuda.get_device_name(device) if device.type == "cuda" else None,
+        "cuda_reduction_backend": training.CUDA_REDUCTION_BACKEND,
         "physical_batch_size": args.physical_batch_size,
         "accumulation_steps": args.accumulation_steps,
         "logical_batch_size": args.physical_batch_size * args.accumulation_steps,
         "lambda": args.lambda_value,
         "learning_rate": args.learning_rate,
         "seed": args.seed,
+        "max_peak_cuda_allocated_bytes": args.max_peak_cuda_allocated_bytes,
+        "max_peak_cuda_reserved_fraction": args.max_peak_cuda_reserved_fraction,
         "loader": loader,
         "bridge": {
             "path": str(args.bridge.resolve()),
@@ -184,6 +260,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--lambda", type=float, default=training.DEFAULT_LAMBDA, dest="lambda_value")
     parser.add_argument("--learning-rate", type=float, default=training.DEFAULT_LEARNING_RATE)
     parser.add_argument("--seed", type=int, default=2_703_024_642)
+    parser.add_argument("--max-peak-cuda-allocated-bytes", type=int, default=2_147_483_648)
+    parser.add_argument("--max-peak-cuda-reserved-fraction", type=float, default=0.80)
     return parser.parse_args()
 
 

@@ -51,6 +51,7 @@ RELATION_ROWS = 704
 EXPANDED_ROWS_PER_BUCKET = 2 * RELATION_ROWS
 TIED_ROWS = RELATION_BUCKETS * RELATION_ROWS
 TRANSFORMER_COLUMNS = M512.transformer_width + M512.psqt_buckets
+CUDA_REDUCTION_BACKEND = "ALICE_V2_TIED_DETERMINISTIC_SORT_ROW_V1"
 
 NNUE_TO_SCORE = 600.0
 SCORE_INPUT_SCALE = 410.0
@@ -159,23 +160,124 @@ class TiedSparseFeatureTransformer(nn.Module):
             .clone()
         )
 
-    def forward(self, indices: Tensor, values: Tensor) -> Tensor:
+    @staticmethod
+    def canonical_indices(indices: Tensor) -> Tensor:
+        """Map expanded SAME/OTHER rows to the single tied parameter row."""
+        _require(indices.ndim == 2, "legacy sparse indices must be a 2D tensor")
         _require(
-            indices.ndim == 2 and values.shape == indices.shape,
-            "legacy sparse indices and values must be equal 2D tensors",
+            indices.dtype in (torch.int32, torch.int64),
+            "legacy sparse indices must be int32 or int64",
         )
-        valid = indices >= 0
-        safe = indices.clamp(min=0).long()
+        valid = indices != -1
+        padding_seen = torch.cumsum((~valid).to(torch.int32), dim=1) > 0
+        index_contract = (
+            ((indices == -1) | ((indices >= 0) & (indices < PIECE_SQUARE_DIMENSIONS))).all()
+            & (~(valid & padding_seen)).all()
+        )
         _require(
-            not bool(torch.any(safe >= PIECE_SQUARE_DIMENSIONS).detach().cpu()),
-            "legacy sparse feature index is outside 0..45055",
+            bool(index_contract.detach().cpu()),
+            "legacy sparse indices are out of range or padding is not suffix-only",
         )
+        safe = torch.where(valid, indices, torch.zeros_like(indices))
         bucket = torch.div(safe, EXPANDED_ROWS_PER_BUCKET, rounding_mode="floor")
         canonical = torch.remainder(safe, RELATION_ROWS)
         tied = bucket * RELATION_ROWS + canonical
-        weighted = self.weight[tied] * values.unsqueeze(-1)
+        return torch.where(valid, tied, torch.full_like(tied, -1))
+
+    def _validate_view(self, indices: Tensor, values: Tensor, label: str) -> None:
+        _require(
+            indices.ndim == 2 and values.shape == indices.shape,
+            f"{label} sparse indices and values must be equal 2D tensors",
+        )
+        _require(indices.device == values.device, f"{label} sparse tensors changed device")
+        _require(indices.device == self.weight.device, f"{label} sparse inputs changed device")
+        _require(values.dtype == torch.float32, f"{label} sparse values must be float32")
+        _require(indices.is_contiguous(), f"{label} sparse indices must be contiguous")
+        _require(values.is_contiguous(), f"{label} sparse values must be contiguous")
+        _require(
+            bool(torch.isfinite(values).all().detach().cpu()),
+            f"{label} sparse values are non-finite",
+        )
+
+    def reference_forward(self, indices: Tensor, values: Tensor) -> Tensor:
+        """Small-batch reference used by CPU tests and CUDA parity checks."""
+        self._validate_view(indices, values, "legacy")
+        tied = self.canonical_indices(indices)
+        valid = tied >= 0
+        safe = tied.clamp(min=0).long()
+        weighted = self.weight[safe] * values.unsqueeze(-1)
         weighted = weighted * valid.unsqueeze(-1)
         return weighted.sum(dim=1) + self.bias
+
+    def reference_forward_pair(
+        self,
+        white_indices: Tensor,
+        white_values: Tensor,
+        black_indices: Tensor,
+        black_values: Tensor,
+    ) -> tuple[Tensor, Tensor]:
+        """CPU oracle for the fused production White/Black contract."""
+
+        self._validate_view(white_indices, white_values, "white")
+        self._validate_view(black_indices, black_values, "black")
+        _require(white_indices.shape == black_indices.shape, "sparse view shapes differ")
+        return (
+            self.reference_forward(white_indices, white_values),
+            self.reference_forward(black_indices, black_values),
+        )
+
+    def forward_pair(
+        self,
+        white_indices: Tensor,
+        white_values: Tensor,
+        black_indices: Tensor,
+        black_values: Tensor,
+    ) -> tuple[Tensor, Tensor]:
+        self._validate_view(white_indices, white_values, "white")
+        self._validate_view(black_indices, black_values, "black")
+        _require(white_indices.shape == black_indices.shape, "sparse view shapes differ")
+        if not white_indices.is_cuda:
+            return self.reference_forward_pair(
+                white_indices,
+                white_values,
+                black_indices,
+                black_values,
+            )
+
+        from alice_v2_tied_feature_transformer_cuda import BACKEND_ID, tied_pair_transform
+
+        _require(BACKEND_ID == CUDA_REDUCTION_BACKEND, "Alice CUDA backend identity drift")
+        white_tied = self.canonical_indices(white_indices).to(dtype=torch.int32).contiguous()
+        black_tied = self.canonical_indices(black_indices).to(dtype=torch.int32).contiguous()
+        return tied_pair_transform(
+            white_tied,
+            white_values,
+            black_tied,
+            black_values,
+            self.weight,
+            self.bias,
+        )
+
+    def forward(self, indices: Tensor, values: Tensor) -> Tensor:
+        self._validate_view(indices, values, "legacy")
+        if not indices.is_cuda:
+            return self.reference_forward(indices, values)
+
+        from alice_v2_tied_feature_transformer_cuda import BACKEND_ID, tied_pair_transform
+
+        _require(BACKEND_ID == CUDA_REDUCTION_BACKEND, "Alice CUDA backend identity drift")
+        tied = self.canonical_indices(indices).to(dtype=torch.int32).contiguous()
+        padding = torch.full_like(tied, -1)
+        zero_values = torch.zeros_like(values)
+        output, _ = tied_pair_transform(
+            tied,
+            values,
+            padding,
+            zero_values,
+            self.weight,
+            self.bias,
+        )
+        return output
 
 
 class TiedLegacyM512(nn.Module):
@@ -214,8 +316,12 @@ class TiedLegacyM512(nn.Module):
         psqt_indices: Tensor,
         layer_stack_indices: Tensor,
     ) -> Tensor:
-        white = self.input(white_indices, white_values)
-        black = self.input(black_indices, black_values)
+        white, black = self.input.forward_pair(
+            white_indices,
+            white_values,
+            black_indices,
+            black_values,
+        )
         width = M512.transformer_width
         white_ft, white_psqt = torch.split(white, [width, M512.psqt_buckets], dim=1)
         black_ft, black_psqt = torch.split(black, [width, M512.psqt_buckets], dim=1)
@@ -612,6 +718,7 @@ def _configuration(args: argparse.Namespace, roles: Mapping[str, object]) -> dic
         "feature": FEATURE,
         "legacy_feature": LEGACY_FEATURE,
         "relation_constraint": "one trainable mean row expanded to SAME/OTHER",
+        "cuda_reduction_backend": CUDA_REDUCTION_BACKEND,
         "lambda": args.lambda_value,
         "network_to_score": NNUE_TO_SCORE,
         "score_input_scale": SCORE_INPUT_SCALE,

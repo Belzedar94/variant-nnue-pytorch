@@ -15,7 +15,10 @@ from alice_native_v2 import M512
 from alice_v2_model import CompactAliceV2NNUE
 from alice_v2_legacy_train import (
     DEFAULT_LAMBDA,
+    PIECE_SQUARE_DIMENSIONS,
+    TrainingError,
     TiedLegacyM512,
+    TiedSparseFeatureTransformer,
     legacy_loss_terms,
 )
 
@@ -85,6 +88,72 @@ class AliceV2LegacyTrainTests(unittest.TestCase):
             tied.input.weight.add_(0.25)
         expanded = tied.expanded_state_dict()["input.weight"].reshape(32, 2, 704, 520)
         self.assertTrue(torch.equal(expanded[:, 0], expanded[:, 1]))
+
+    def test_canonical_indices_collapse_relation_pairs_and_preserve_padding(self) -> None:
+        indices = torch.tensor(
+            [
+                [0, 704, 1408 + 3, 1408 + 704 + 3, -1, -1],
+                [31 * 1408 + 12, 31 * 1408 + 716, -1, -1, -1, -1],
+            ],
+            dtype=torch.int32,
+        )
+        actual = TiedSparseFeatureTransformer.canonical_indices(indices)
+        expected = torch.tensor(
+            [
+                [0, 0, 707, 707, -1, -1],
+                [31 * 704 + 12, 31 * 704 + 12, -1, -1, -1, -1],
+            ],
+            dtype=torch.int32,
+        )
+        self.assertTrue(torch.equal(actual, expected))
+
+    def test_reference_forward_accumulates_duplicate_tied_rows(self) -> None:
+        module = TiedSparseFeatureTransformer()
+        with torch.no_grad():
+            module.weight.zero_()
+            module.bias.zero_()
+            module.weight[0, 0] = 3.0
+        indices = torch.tensor([[0, 704, -1]], dtype=torch.int32)
+        values = torch.tensor([[0.25, 0.75, 0.0]], dtype=torch.float32)
+        actual = module.reference_forward(indices, values)
+        self.assertEqual(float(actual[0, 0]), 3.0)
+        self.assertTrue(torch.equal(actual[0, 1:], torch.zeros_like(actual[0, 1:])))
+
+    def test_canonical_indices_reject_malformed_padding_and_ranges(self) -> None:
+        malformed = (
+            torch.tensor([[0, -2, -1]], dtype=torch.int32),
+            torch.tensor([[0, PIECE_SQUARE_DIMENSIONS, -1]], dtype=torch.int32),
+            torch.tensor([[0, -1, 704]], dtype=torch.int32),
+        )
+        for indices in malformed:
+            with self.subTest(indices=indices.tolist()):
+                with self.assertRaises(TrainingError):
+                    TiedSparseFeatureTransformer.canonical_indices(indices)
+
+    def test_reference_forward_pair_preserves_view_order(self) -> None:
+        module = TiedSparseFeatureTransformer()
+        with torch.no_grad():
+            module.weight.uniform_(-0.01, 0.01)
+            module.bias.uniform_(-0.01, 0.01)
+        white_indices = torch.tensor([[0, 704, -1]], dtype=torch.int32)
+        black_indices = torch.tensor([[3, 707, -1]], dtype=torch.int32)
+        white_values = torch.tensor([[0.25, 0.75, 0.0]], dtype=torch.float32)
+        black_values = torch.tensor([[0.6, 0.4, 0.0]], dtype=torch.float32)
+        white, black = module.reference_forward_pair(
+            white_indices,
+            white_values,
+            black_indices,
+            black_values,
+        )
+        self.assertTrue(torch.equal(white, module.reference_forward(white_indices, white_values)))
+        self.assertTrue(torch.equal(black, module.reference_forward(black_indices, black_values)))
+
+    def test_sparse_forward_rejects_non_finite_values(self) -> None:
+        module = TiedSparseFeatureTransformer()
+        indices = torch.tensor([[0, -1]], dtype=torch.int32)
+        values = torch.tensor([[float("nan"), 0.0]], dtype=torch.float32)
+        with self.assertRaises(TrainingError):
+            module(indices, values)
 
     def test_legacy_loss_matches_historical_formula(self) -> None:
         output = torch.tensor([[0.25], [-0.75]])
